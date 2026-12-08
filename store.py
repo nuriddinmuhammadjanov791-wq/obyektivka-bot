@@ -11,6 +11,7 @@ import collections
 import datetime
 import logging
 import os
+import time
 
 log = logging.getLogger("store")
 DAY = 86400
@@ -60,6 +61,8 @@ class Store:
         self.made, self.rates = collections.Counter(), collections.Counter()
         self.started = datetime.datetime.now()
         self._tasks = set()
+        self.fresh, self.ref_by = set(), {}          # yangi kirganlar; taklif qilgan odam
+        self._contest, self._contest_ts, self._top = None, 0, (0, [])
 
     # ---------- fon yozuvi ----------
     def _bg(self, *cmds):
@@ -95,6 +98,8 @@ class Store:
                         ("GET", self.k("use", "chat", uid, today)),
                         ("SISMEMBER", self.k("optout"), uid),
                         ("SISMEMBER", self.k("vip"), uid),
+                        ("SISMEMBER", self.k("users"), uid),
+                        ("GET", self.k("ref", "by", uid)),
                     ])
                     if res[0]:
                         self.profiles[uid] = _pairs(res[0])
@@ -104,6 +109,10 @@ class Store:
                         self.optout.add(uid)
                     if res[4]:
                         self.vip.add(uid)
+                    if not res[5]:
+                        self.fresh.add(uid)       # bazada yo'q edi: haqiqiy yangi foydalanuvchi
+                    if res[6]:
+                        self.ref_by[uid] = int(res[6])
                 except Exception as e:
                     log.warning("Foydalanuvchini yuklab bo‘lmadi: %s", e)
         if rec.get("day") != today:
@@ -196,6 +205,119 @@ class Store:
             except Exception as e:
                 log.warning("Ro‘yxatni olib bo‘lmadi: %s", e)
         return sorted(set(self.users) - self.blocked - self.optout)
+
+    # ---------- konkurs / referal ----------
+    async def contest(self, force=False):
+        if not self.db:
+            return None
+        now = time.time()
+        if not force and now - self._contest_ts < 60:
+            return self._contest
+        try:
+            (flat,) = await self.db.pipe([("HGETALL", self.k("contest"))])
+            h = _pairs(flat)
+            self._contest = ({"id": h["id"], "start": int(h["start"]), "end": int(h["end"]),
+                              "prize": h.get("prize", "")} if h.get("id") else None)
+            self._contest_ts = now
+        except Exception as e:
+            log.warning("Konkursni o‘qib bo‘lmadi: %s", e)
+        return self._contest
+
+    @staticmethod
+    def contest_active(c):
+        return bool(c) and c["start"] <= time.time() <= c["end"]
+
+    async def start_contest(self, days, prize):
+        now = int(time.time())
+        c = {"id": str(now), "start": now, "end": now + int(days * DAY), "prize": prize}
+        await self.db.pipe([("DEL", self.k("contest")),
+                            ("HSET", self.k("contest"), "id", c["id"], "start", c["start"], "end", c["end"],
+                             "prize", prize)])
+        self._contest, self._contest_ts, self._top = c, time.time(), (0, [])
+        return c
+
+    async def stop_contest(self):
+        c = await self.contest(True)
+        if c:
+            c["end"] = int(time.time())
+            await self.db.pipe([("HSET", self.k("contest"), "end", c["end"])])
+        return c
+
+    async def ref_bind(self, uid, inviter):
+        """Yangi foydalanuvchini taklif qilgan odamga bog'laydi (faqat birinchi marta, o'zini emas)."""
+        if not self.db or uid not in self.fresh or inviter == uid:
+            return False
+        try:
+            (exists,) = await self.db.pipe([("SISMEMBER", self.k("users"), inviter)])
+            if not exists:
+                return False
+            (ok,) = await self.db.pipe([("SET", self.k("ref", "by", uid), inviter, "NX")])
+        except Exception as e:
+            log.warning("Taklifni bog‘lab bo‘lmadi: %s", e)
+            return False
+        if ok is None:
+            return False
+        self.ref_by[uid] = inviter
+        return True
+
+    async def ref_credit(self, uid):
+        """Taklif qilingan odam 1 ta hujjat tayyorlaganda: taklif qilganga 1 ball. (inviter, jami) yoki None."""
+        inv = self.ref_by.get(uid)
+        if not inv or not self.db:
+            return None
+        c = await self.contest()
+        if not self.contest_active(c):
+            return None
+        try:
+            ok, banned = await self.db.pipe([("SET", self.k("ref", "ok", c["id"], uid), 1, "NX"),
+                                             ("SISMEMBER", self.k("banned"), inv)])
+            if ok is None or banned:
+                return None
+            _, _, score = await self.db.pipe([("SADD", self.k("ref", "kids", c["id"], inv), uid),
+                                              ("ZINCRBY", self.k("lb", c["id"]), 1, inv),
+                                              ("ZSCORE", self.k("lb", c["id"]), inv)])
+            self._top = (0, [])
+            return inv, int(float(score))
+        except Exception as e:
+            log.warning("Ball berib bo‘lmadi: %s", e)
+            return None
+
+    async def ref_me(self, uid):
+        c = await self.contest()
+        if not c:
+            return 0, None
+        sc, rk = await self.db.pipe([("ZSCORE", self.k("lb", c["id"]), uid), ("ZREVRANK", self.k("lb", c["id"]), uid)])
+        return (int(float(sc)) if sc is not None else 0), (int(rk) + 1 if rk is not None else None)
+
+    async def top(self, n=10, cache=True):
+        """[(uid, ball, ism, username)] — eng ko'p taklif qilganlar."""
+        c = await self.contest()
+        if not c:
+            return []
+        if cache and n <= 10 and time.time() - self._top[0] < 60 and self._top[1]:
+            return self._top[1][:n]
+        (flat,) = await self.db.pipe([("ZREVRANGE", self.k("lb", c["id"]), 0, n - 1, "WITHSCORES")])
+        pairs = [(int(flat[i]), int(float(flat[i + 1]))) for i in range(0, len(flat or []), 2)]
+        names = await self.db.pipe([("HMGET", self.k("user", u), "name", "username") for u, _ in pairs]) if pairs else []
+        out = [(u, sc, (nm or [None, None])[0] or "", (nm or [None, None])[1] or "") for (u, sc), nm in zip(pairs, names)]
+        if n <= 10:
+            self._top = (time.time(), out)
+        return out
+
+    async def ref_kids(self, inviter):
+        c = await self.contest()
+        if not c:
+            return []
+        (ids,) = await self.db.pipe([("SMEMBERS", self.k("ref", "kids", c["id"], inviter))])
+        return sorted(int(x) for x in (ids or []))
+
+    async def ref_ban(self, uid):
+        c = await self.contest()
+        cmds = [("SADD", self.k("banned"), uid)]
+        if c:
+            cmds.append(("ZREM", self.k("lb", c["id"]), uid))
+        await self.db.pipe(cmds)
+        self._top = (0, [])
 
     # ---------- statistika ----------
     def count(self, form):

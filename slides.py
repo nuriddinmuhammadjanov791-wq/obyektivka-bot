@@ -266,17 +266,22 @@ def content_slide(prs, th, item, n, idx):
         rect(s, 0.9, 1.8, 1.6, 0.06, acc)
 
     has_banner = bool(item.get("key_point"))
+    formula = (item.get("formula") or "").strip()
     body_bottom = 6.0 if has_banner else 6.85
+    if formula:
+        body_bottom -= 1.0
     body_h = body_bottom - 2.05
     img = item.get("img")
     if img:
         right = idx % 2 == 0
-        img_x = 12.43 - IMG_W if right else 0.9
-        txt_x = 0.9 if right else 0.9 + IMG_W + 0.45
-        txt_w = 11.53 - IMG_W - 0.45
-        img_y = 2.05 + max(0, (body_h - IMG_H) / 2)
-        shape(s, MSO_SHAPE.RECTANGLE, img_x + 0.1, img_y + 0.1, IMG_W, IMG_H, acc)
-        s.shapes.add_picture(io.BytesIO(img), I(img_x), I(img_y), I(IMG_W), I(IMG_H))
+        ih = min(IMG_H, body_h)
+        iw = ih * IMG_RATIO
+        img_x = 12.43 - iw if right else 0.9
+        txt_x = 0.9 if right else 0.9 + iw + 0.45
+        txt_w = 11.53 - iw - 0.45
+        img_y = 2.05 + max(0, (body_h - ih) / 2)
+        shape(s, MSO_SHAPE.RECTANGLE, img_x + 0.1, img_y + 0.1, iw, ih, acc)
+        s.shapes.add_picture(io.BytesIO(img), I(img_x), I(img_y), I(iw), I(ih))
     else:
         txt_x, txt_w = 0.9, 11.5
 
@@ -301,6 +306,11 @@ def content_slide(prs, th, item, n, idx):
         r2.font.name = th["fb"]
         r2.font.color.rgb = C(th["text"])
 
+    if formula:
+        fy = body_bottom + 0.1
+        shape(s, MSO_SHAPE.ROUNDED_RECTANGLE, 0.9, fy, 11.53, 0.8, None, acc, 2)
+        text(s, 1.1, fy, 11.1, 0.8, formula, 28 if len(formula) < 40 else 20, th["title"], True, th["ft"],
+             PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
     if has_banner:
         rect(s, 0.9, 6.1, 11.53, 0.78, th["banner"])
         rect(s, 0.9, 6.1, 0.12, 0.78, acc)
